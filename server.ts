@@ -130,6 +130,7 @@ interface SessionRuntime {
   currentPairingCode: string | null;
   pendingDisplayName: string | null;
   isSocketStarting: boolean;
+  socketStartedAt: number;
   nextSocketAttemptAt: number;
   qrSubscribers: Set<(status: QRConnectionStatus) => void>;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -650,6 +651,7 @@ function createSessionRuntime(ownerId: string, id: string, dataDir: string): Ses
     currentPairingCode: null,
     pendingDisplayName: null,
     isSocketStarting: false,
+    socketStartedAt: 0,
     nextSocketAttemptAt: 0,
     qrSubscribers: new Set(),
     reconnectTimer: null,
@@ -1419,6 +1421,7 @@ function upsertConversationFromChat(ch: any): any | null {
 async function startWhatsAppSocket(forceFreshAuth = false) {
   if (runtime.isSocketStarting) return;
   runtime.isSocketStarting = true;
+  runtime.socketStartedAt = Date.now();
   runtime.nextSocketAttemptAt = 0;
   runtime.isSocketReadyForPairing = false;
   if (!store.account.isConnected) {
@@ -2365,12 +2368,17 @@ app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) =
     runtime.reconnectTimer === null &&
     !hasRecentPairingHandshake;
   const isSocketWaitingForQR = Boolean(runtime.waSocket) && !runtime.currentQRDataUrl;
+  const canRestartSocketWaitingForQR =
+    isSocketWaitingForQR &&
+    !runtime.isSocketStarting &&
+    runtime.reconnectTimer === null &&
+    Date.now() - runtime.socketStartedAt >= 30000;
 
   if (
     forceRefresh &&
     !store.account.isConnected &&
     !isHandshakeInProgress &&
-    !isSocketWaitingForQR
+    (!isSocketWaitingForQR || canRestartSocketWaitingForQR)
   ) {
     runtime.lastPairingActivityAt = 0;
     await startWhatsAppSocket(true);
