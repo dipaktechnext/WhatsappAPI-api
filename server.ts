@@ -107,6 +107,16 @@ interface ServerDataStore {
   };
 }
 
+interface QRConnectionStatus {
+  isConnected: boolean;
+  connectionState: ServerDataStore['account']['connectionState'];
+  qrDataUrl: string | null;
+  pairingCode: string | null;
+  expiresInSeconds: number;
+  retryAfterSeconds: number;
+  error?: string;
+}
+
 interface SessionRuntime {
   id: string;
   ownerId: string;
@@ -121,6 +131,7 @@ interface SessionRuntime {
   pendingDisplayName: string | null;
   isSocketStarting: boolean;
   nextSocketAttemptAt: number;
+  qrSubscribers: Set<(status: QRConnectionStatus) => void>;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   isSocketReadyForPairing: boolean;
   socketReadyWaiters: Array<() => void>;
@@ -211,6 +222,45 @@ const sessionRuntimes = new Map<string, SessionRuntime>();
 
 function getSessionRuntime(): SessionRuntime {
   return sessionContext.getStore() || defaultSession;
+}
+
+function getQRConnectionStatus(): QRConnectionStatus {
+  const recentPairingHandshake =
+    runtime.lastPairingActivityAt > 0 && Date.now() - runtime.lastPairingActivityAt < 45000;
+  const isHandshakeInProgress =
+    !store.account.isConnected &&
+    !runtime.currentQRDataUrl &&
+    (runtime.reconnectTimer !== null || recentPairingHandshake);
+  const connectionState = store.account.isConnected
+    ? 'connected'
+    : isHandshakeInProgress
+      ? 'reconnecting'
+      : runtime.currentQRDataUrl
+        ? 'connecting'
+        : store.account.connectionState === 'reconnecting'
+          ? 'connecting'
+          : store.account.connectionState;
+
+  return {
+    isConnected: store.account.isConnected,
+    connectionState,
+    qrDataUrl: runtime.currentQRDataUrl,
+    pairingCode: runtime.currentPairingCode,
+    expiresInSeconds: 60,
+    retryAfterSeconds: connectionState === 'reconnecting'
+      ? 10
+      : runtime.currentQRDataUrl
+        ? 50
+        : Math.max(3, Math.ceil((runtime.nextSocketAttemptAt - Date.now()) / 1000)),
+    error: store.syncProgress.error || undefined,
+  };
+}
+
+function notifyQRSubscribers() {
+  const status = getQRConnectionStatus();
+  for (const subscriber of runtime.qrSubscribers) {
+    subscriber(status);
+  }
 }
 
 const runtime = new Proxy({} as SessionRuntime, {
@@ -601,6 +651,7 @@ function createSessionRuntime(ownerId: string, id: string, dataDir: string): Ses
     pendingDisplayName: null,
     isSocketStarting: false,
     nextSocketAttemptAt: 0,
+    qrSubscribers: new Set(),
     reconnectTimer: null,
     isSocketReadyForPairing: false,
     socketReadyWaiters: [],
@@ -1374,6 +1425,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
     store.account.connectionState = 'connecting';
     store.syncProgress.error = null;
     saveStore(store);
+    notifyQRSubscribers();
   }
 
   if (runtime.reconnectTimer) {
@@ -1541,6 +1593,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
           }, delayMs);
         }
       }
+      notifyQRSubscribers();
     });
 
     // Live LID <-> Phone Number Mapping updates from Baileys v7
@@ -1931,6 +1984,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
     runtime.lastPairingActivityAt = 0;
     runtime.nextSocketAttemptAt = Date.now() + 10000;
     saveStore(store);
+    notifyQRSubscribers();
   } finally {
     runtime.isSocketStarting = false;
   }
@@ -2302,12 +2356,9 @@ app.get(['/api/avatar/:jid', '/api/v1/avatar/:jid'], requireApiToken, async (req
 // 3. Get Live WhatsApp Web QR Code
 app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) => {
   const forceRefresh = req.query.refresh === 'true';
+  const isHandshakeInProgress = getQRConnectionStatus().connectionState === 'reconnecting';
   const hasRecentPairingHandshake =
     runtime.lastPairingActivityAt > 0 && Date.now() - runtime.lastPairingActivityAt < 45000;
-  const isHandshakeInProgress =
-    !store.account.isConnected &&
-    !runtime.currentQRDataUrl &&
-    (runtime.reconnectTimer !== null || hasRecentPairingHandshake);
   const isStaleReconnectState =
     !store.account.isConnected &&
     store.account.connectionState === 'reconnecting' &&
@@ -2338,25 +2389,52 @@ app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) =
     } catch {}
   }
 
-  const connectionState = store.account.isConnected
-    ? 'connected'
-    : isHandshakeInProgress
-      ? 'reconnecting'
-      : runtime.currentQRDataUrl
-        ? 'connecting'
-        : store.account.connectionState === 'reconnecting'
-          ? 'connecting'
-          : store.account.connectionState;
-  res.json({
-    isConnected: store.account.isConnected,
-    connectionState,
-    qrDataUrl: runtime.currentQRDataUrl,
-    pairingCode: runtime.currentPairingCode,
-    expiresInSeconds: 60,
-    retryAfterSeconds: connectionState === 'reconnecting'
-      ? 10
-      : Math.max(3, Math.ceil((runtime.nextSocketAttemptAt - Date.now()) / 1000)),
-    error: store.syncProgress.error,
+  res.json(getQRConnectionStatus());
+});
+
+app.get(['/api/auth/qr/stream', '/api/v1/auth/qr/stream'], requireApiToken, (_req, res) => {
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const subscribers = runtime.qrSubscribers;
+  const sendStatus = (status: QRConnectionStatus) => {
+    if (!res.destroyed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(status)}\n\n`);
+    }
+  };
+  subscribers.add(sendStatus);
+  sendStatus(getQRConnectionStatus());
+
+  const hasRecentPairingHandshake =
+    runtime.lastPairingActivityAt > 0 && Date.now() - runtime.lastPairingActivityAt < 45000;
+  const isStaleReconnectState =
+    !store.account.isConnected &&
+    store.account.connectionState === 'reconnecting' &&
+    runtime.reconnectTimer === null &&
+    !hasRecentPairingHandshake;
+  if (
+    !store.account.isConnected &&
+    (!runtime.waSocket || isStaleReconnectState) &&
+    !runtime.isSocketStarting &&
+    runtime.reconnectTimer === null &&
+    Date.now() >= runtime.nextSocketAttemptAt
+  ) {
+    startWhatsAppSocket(false);
+  }
+
+  const heartbeat = setInterval(() => {
+    if (!res.destroyed && !res.writableEnded) {
+      res.write(': keep-alive\n\n');
+    }
+  }, 15000);
+
+  res.on('close', () => {
+    clearInterval(heartbeat);
+    subscribers.delete(sendStatus);
   });
 });
 
@@ -2404,6 +2482,7 @@ app.post(['/api/auth/pairing-code', '/api/v1/auth/pairing-code'], requireApiToke
     runtime.currentPairingCode = formattedCode;
     store.account.connectionState = 'connecting';
     saveStore(store);
+    notifyQRSubscribers();
 
     res.json({ success: true, pairingCode: formattedCode });
   } catch (err: any) {
@@ -2459,6 +2538,7 @@ app.post(['/api/auth/disconnect', '/api/v1/auth/disconnect'], requireApiToken, a
     store.messages = {};
 
     saveStore(store, true);
+    notifyQRSubscribers();
     setTimeout(() => startWhatsAppSocket(false), 600);
 
     res.json({ success: true, account: store.account });
