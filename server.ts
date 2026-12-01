@@ -205,6 +205,56 @@ function saveApiTokens() {
   fs.writeFileSync(API_TOKENS_FILE, JSON.stringify(apiTokens, null, 2), 'utf-8');
 }
 
+function validateNewTenantCredentials(
+  tenantId: string,
+  token: string
+): { tokenHash: string } | { status: number; error: string } {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(tenantId) || tenantId.toLowerCase() === 'local') {
+    return {
+      status: 400,
+      error: 'Tenant ID must be 1-64 letters, numbers, dots, underscores, or hyphens, and cannot be "local".',
+    };
+  }
+  if (apiTokens.some((record) => record.ownerId === tenantId)) {
+    return { status: 409, error: 'This tenant ID is already registered. Use its existing API token.' };
+  }
+  const isLegacyRandomToken = /^wsh_[0-9a-f]{64}$/i.test(token);
+  if (
+    token.length < 64 ||
+    token.length > 256 ||
+    !/^[A-Za-z0-9_-]+$/.test(token) ||
+    (!isLegacyRandomToken && new Set(token).size < 20)
+  ) {
+    return {
+      status: 400,
+      error: 'API token must be 64-256 URL-safe characters with at least 20 distinct characters, or use the existing wsh_ plus 64-hex token format.',
+    };
+  }
+
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  if (apiTokens.some((record) => record.hash === tokenHash)) {
+    return { status: 409, error: 'This API token already exists. Choose a different token value.' };
+  }
+
+  return { tokenHash };
+}
+
+const TENANT_REGISTRATION_WINDOW_MS = 60 * 60 * 1000;
+const MAX_TENANT_REGISTRATIONS_PER_WINDOW = 10;
+let tenantRegistrationWindowStartedAt = Date.now();
+let tenantRegistrationsInWindow = 0;
+
+function canRegisterTenant(): boolean {
+  const now = Date.now();
+  if (now - tenantRegistrationWindowStartedAt >= TENANT_REGISTRATION_WINDOW_MS) {
+    tenantRegistrationWindowStartedAt = now;
+    tenantRegistrationsInWindow = 0;
+  }
+  if (tenantRegistrationsInWindow >= MAX_TENANT_REGISTRATIONS_PER_WINDOW) return false;
+  tenantRegistrationsInWindow += 1;
+  return true;
+}
+
 function isLocalRequest(req: express.Request): boolean {
   const address = req.socket.remoteAddress || '';
   return address === '::1' || address === '127.0.0.1' || address === '::ffff:127.0.0.1';
@@ -2272,39 +2322,16 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
   }
 
   const requestedOwnerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : '';
-  if (
-    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(requestedOwnerId) ||
-    requestedOwnerId.toLowerCase() === 'local'
-  ) {
-    return res.status(400).json({
-      error: 'Tenant ID must be 1-64 letters, numbers, dots, underscores, or hyphens, and cannot be "local".',
-    });
-  }
-  if (apiTokens.some((record) => record.ownerId === requestedOwnerId)) {
-    return res.status(409).json({ error: 'This tenant ID is already in use. Choose a unique tenant ID.' });
-  }
-
   const token = typeof req.body?.token === 'string' ? req.body.token : '';
-  if (
-    token.length < 64 ||
-    token.length > 256 ||
-    !/^[A-Za-z0-9_-]+$/.test(token) ||
-    new Set(token).size < 20
-  ) {
-    return res.status(400).json({
-      error: 'API token must be 64-256 characters, use only letters, numbers, "_" or "-", and contain at least 20 distinct characters.',
-    });
-  }
-
-  const tokenHash = createHash('sha256').update(token).digest('hex');
-  if (apiTokens.some((record) => record.hash === tokenHash)) {
-    return res.status(409).json({ error: 'This API token already exists. Choose a different token value.' });
+  const credentials = validateNewTenantCredentials(requestedOwnerId, token);
+  if ('error' in credentials) {
+    return res.status(credentials.status).json({ error: credentials.error });
   }
 
   const record: ApiTokenRecord = {
     id: randomUUID(),
     name,
-    hash: tokenHash,
+    hash: credentials.tokenHash,
     ownerId: requestedOwnerId,
     createdAt: Date.now(),
     lastUsedAt: null,
@@ -2325,6 +2352,52 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
   res.status(201).json({
     token,
     tokenInfo: { id: record.id, name: record.name, ownerId: record.ownerId, createdAt: record.createdAt, lastUsedAt: record.lastUsedAt },
+  });
+});
+
+app.post(['/api/tenant/register', '/api/v1/tenant/register'], (req, res) => {
+  const tenantId = typeof req.body?.tenantId === 'string' ? req.body.tenantId.trim() : '';
+  const token = typeof req.body?.apiToken === 'string' ? req.body.apiToken : '';
+  const credentials = validateNewTenantCredentials(tenantId, token);
+  if ('error' in credentials) {
+    return res.status(credentials.status).json({ error: credentials.error });
+  }
+  if (!canRegisterTenant()) {
+    return res.status(429).json({ error: 'Tenant registration is temporarily limited. Try again later.' });
+  }
+
+  const requestedName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (requestedName.length > 80) {
+    return res.status(400).json({ error: 'Tenant name must be 80 characters or fewer.' });
+  }
+
+  const record: ApiTokenRecord = {
+    id: randomUUID(),
+    name: requestedName || tenantId,
+    hash: credentials.tokenHash,
+    ownerId: tenantId,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+  };
+  apiTokens.unshift(record);
+
+  try {
+    saveApiTokens();
+  } catch (error) {
+    apiTokens.shift();
+    console.error('Could not save self-registered tenant credentials:', error);
+    return res.status(500).json({ error: 'Could not save tenant credentials. Please try again later.' });
+  }
+
+  res.status(201).json({
+    token,
+    tokenInfo: {
+      id: record.id,
+      name: record.name,
+      ownerId: record.ownerId,
+      createdAt: record.createdAt,
+      lastUsedAt: record.lastUsedAt,
+    },
   });
 });
 
