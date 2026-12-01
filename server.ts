@@ -2991,7 +2991,7 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
 // 9. Send Message (Text or Real Uploaded Image/Document)
 app.post('/api/messages/send', async (req, res) => sendMessageToChat(req, res));
 
-app.post('/api/messages/send-pdf', async (req, res) => {
+app.post(['/api/messages/send-pdf', '/api/v1/messages/send-pdf'], requireApiToken, async (req, res) => {
   const { chatId, content = '', fileName = 'document.pdf', base64 } = req.body;
 
   if (!chatId || !base64) {
@@ -3019,7 +3019,7 @@ app.post('/api/messages/send-pdf', async (req, res) => {
 });
 
 // 10. Import WhatsApp Chat Export (.txt) with Deduplication
-app.post('/api/messages/import-export', (req, res) => {
+app.post(['/api/messages/import-export', '/api/v1/messages/import-export'], requireApiToken, (req, res) => {
   const { chatId, messages: importedMessages, chatName, isGroup } = req.body;
   if (!chatId || !Array.isArray(importedMessages)) {
     return res.status(400).json({ error: 'chatId and messages array are required' });
@@ -3100,7 +3100,7 @@ app.post('/api/messages/import-export', (req, res) => {
 });
 
 // 11. Suggest Keyword / Fallback Reply for Active Chat Composer
-app.post('/api/ai/reply', (req, res) => {
+app.post(['/api/ai/reply', '/api/v1/ai/reply'], requireApiToken, (req, res) => {
   const { chatId } = req.body;
   if (!chatId) {
     return res.status(400).json({ error: 'chatId is required' });
@@ -3133,7 +3133,7 @@ app.post('/api/ai/reply', (req, res) => {
 });
 
 // 12. Live Rule Tester for Keyword & Fallback Modal
-app.post('/api/ai/test-agent', (req, res) => {
+app.post(['/api/ai/test-agent', '/api/v1/ai/test-agent'], requireApiToken, (req, res) => {
   const { message, draftConfig } = req.body;
   if (!message || !String(message).trim()) {
     return res.status(400).json({ error: 'Test message is required' });
@@ -3162,7 +3162,7 @@ app.post('/api/ai/test-agent', (req, res) => {
 });
 
 // 13. Save Keyword Rules & Fallback Settings
-app.post('/api/ai/settings', (req, res) => {
+app.post(['/api/ai/settings', '/api/v1/ai/settings'], requireApiToken, (req, res) => {
   const {
     enabled,
     keywordRules,
@@ -3227,7 +3227,7 @@ app.post('/api/ai/settings', (req, res) => {
 });
 
 // 14. Toggle Per-Chat Auto-Reply
-app.post('/api/conversations/:id/toggle-ai', (req, res) => {
+app.post(['/api/conversations/:id/toggle-ai', '/api/v1/conversations/:id/toggle-ai'], requireApiToken, (req, res) => {
   const { id } = req.params;
   const conv = findConversationForPeer(id) || store.conversations.find((c) => c.id === id);
   if (!conv) {
@@ -3239,7 +3239,7 @@ app.post('/api/conversations/:id/toggle-ai', (req, res) => {
 });
 
 // 15. Mark Conversation as Read
-app.post('/api/conversations/:id/read', (req, res) => {
+app.post(['/api/conversations/:id/read', '/api/v1/conversations/:id/read'], requireApiToken, (req, res) => {
   const { id } = req.params;
   const conv = findConversationForPeer(id) || store.conversations.find((c) => c.id === id);
   if (conv && conv.unreadCount > 0) {
