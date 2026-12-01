@@ -14,9 +14,13 @@ import makeWASocket, {
   Browsers,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
+  proto,
   type WAMessage,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
+
+const userAgentPlatforms = proto.ClientPayload.UserAgent.Platform;
+Object.defineProperty(userAgentPlatforms, 'WEB', { value: userAgentPlatforms.MACOS });
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
