@@ -2364,8 +2364,14 @@ app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) =
     store.account.connectionState === 'reconnecting' &&
     runtime.reconnectTimer === null &&
     !hasRecentPairingHandshake;
+  const isSocketWaitingForQR = Boolean(runtime.waSocket) && !runtime.currentQRDataUrl;
 
-  if (forceRefresh && !store.account.isConnected && !isHandshakeInProgress) {
+  if (
+    forceRefresh &&
+    !store.account.isConnected &&
+    !isHandshakeInProgress &&
+    !isSocketWaitingForQR
+  ) {
     runtime.lastPairingActivityAt = 0;
     await startWhatsAppSocket(true);
   } else if (
