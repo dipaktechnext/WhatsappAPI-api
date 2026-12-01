@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'url';
 import makeWASocket, {
@@ -98,6 +99,32 @@ interface ServerDataStore {
   };
 }
 
+interface SessionRuntime {
+  id: string;
+  ownerId: string;
+  dataFile: string;
+  authDir: string;
+  avatarsDir: string;
+  store: ServerDataStore;
+  waSocket: any;
+  currentRawQR: string | null;
+  currentQRDataUrl: string | null;
+  currentPairingCode: string | null;
+  pendingDisplayName: string | null;
+  isSocketStarting: boolean;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  isSocketReadyForPairing: boolean;
+  socketReadyWaiters: Array<() => void>;
+  lastPairingActivityAt: number;
+  saveDebounceTimer: ReturnType<typeof setTimeout> | null;
+  missingAvatarCache: Map<string, number>;
+  inflightAvatarFetches: Map<string, Promise<Buffer | null>>;
+  enrichmentQueue: Set<string>;
+  isRunningEnrichment: boolean;
+  lastFallbackSentMap: Map<string, number>;
+  activeAutoReplyChats: Set<string>;
+}
+
 const DATA_DIR = process.env.WA_DATA_DIR
   ? path.resolve(process.env.WA_DATA_DIR)
   : path.resolve(PROJECT_ROOT, 'data');
@@ -106,7 +133,7 @@ const API_TOKENS_FILE = path.join(DATA_DIR, 'api_tokens.json');
 const AUTH_DIR = path.join(DATA_DIR, 'wa_auth');
 const AVATARS_DIR = path.join(DATA_DIR, 'avatars');
 
-for (const dir of [DATA_DIR, AUTH_DIR, AVATARS_DIR]) {
+for (const dir of [DATA_DIR, AUTH_DIR, AVATARS_DIR, path.join(DATA_DIR, 'sessions')]) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -116,6 +143,7 @@ interface ApiTokenRecord {
   id: string;
   name: string;
   hash: string;
+  ownerId: string;
   createdAt: number;
   lastUsedAt: number | null;
 }
@@ -125,16 +153,21 @@ function loadApiTokens(): ApiTokenRecord[] {
   try {
     const records = JSON.parse(fs.readFileSync(API_TOKENS_FILE, 'utf-8'));
     if (!Array.isArray(records)) throw new Error('API token store must contain an array.');
-    return records.filter(
-      (record): record is ApiTokenRecord =>
-        record &&
-        typeof record.id === 'string' &&
-        typeof record.name === 'string' &&
-        typeof record.hash === 'string' &&
-        /^[a-f0-9]{64}$/i.test(record.hash) &&
-        typeof record.createdAt === 'number' &&
-        (typeof record.lastUsedAt === 'number' || record.lastUsedAt === null)
-    );
+    return records
+      .filter(
+        (record) =>
+          record &&
+          typeof record.id === 'string' &&
+          typeof record.name === 'string' &&
+          typeof record.hash === 'string' &&
+          /^[a-f0-9]{64}$/i.test(record.hash) &&
+          typeof record.createdAt === 'number' &&
+          (typeof record.lastUsedAt === 'number' || record.lastUsedAt === null)
+      )
+      .map((record) => ({
+        ...record,
+        ownerId: typeof record.ownerId === 'string' && record.ownerId.trim() ? record.ownerId : 'local',
+      }));
   } catch (error) {
     console.error('Could not load API token store; API tokens are disabled until it is repaired:', error);
     return [];
@@ -159,7 +192,32 @@ function requireLocalRequest(req: express.Request, res: express.Response, next: 
   next();
 }
 
+function isVersionedApiRequest(req: express.Request): boolean {
+  return req.originalUrl.split('?')[0].startsWith('/api/v1/');
+}
+
+const sessionContext = new AsyncLocalStorage<SessionRuntime>();
+let defaultSession: SessionRuntime;
+const sessionRuntimes = new Map<string, SessionRuntime>();
+
+function getSessionRuntime(): SessionRuntime {
+  return sessionContext.getStore() || defaultSession;
+}
+
+const runtime = new Proxy({} as SessionRuntime, {
+  get(_target, property) {
+    return Reflect.get(getSessionRuntime(), property);
+  },
+  set(_target, property, value) {
+    return Reflect.set(getSessionRuntime(), property, value);
+  },
+});
+
 function requireApiToken(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!isVersionedApiRequest(req)) {
+    return next();
+  }
+
   const authorization = req.get('authorization') || '';
   const match = authorization.match(/^Bearer\s+(\S+)$/i);
   if (!match) {
@@ -167,9 +225,11 @@ function requireApiToken(req: express.Request, res: express.Response, next: expr
   }
 
   const providedHash = createHash('sha256').update(match[1]).digest('hex');
-  const token = apiTokens.find((record) =>
-    timingSafeEqual(Buffer.from(record.hash, 'hex'), Buffer.from(providedHash, 'hex'))
-  );
+  const token = apiTokens.find((record) => {
+    const storedHash = Buffer.from(record.hash, 'hex');
+    const candidateHash = Buffer.from(providedHash, 'hex');
+    return storedHash.length === candidateHash.length && timingSafeEqual(storedHash, candidateHash);
+  });
   if (!token) {
     return res.status(401).json({ error: 'Invalid or revoked API token.' });
   }
@@ -181,7 +241,8 @@ function requireApiToken(req: express.Request, res: express.Response, next: expr
     console.error('Could not update API token usage metadata:', error);
     return res.status(500).json({ error: 'Could not update API token metadata.' });
   }
-  next();
+  const runtime = getOrCreateSessionRuntime(token.ownerId);
+  sessionContext.run(runtime, next);
 }
 
 // --- JID & PHONE NUMBER UTILITIES ---
@@ -380,10 +441,10 @@ function sanitizeAvatarUrl(url?: string | null): string {
   return url;
 }
 
-function loadStore(): ServerDataStore {
+function loadStore(dataFile = DATA_FILE): ServerDataStore {
   try {
-    if (fs.existsSync(DATA_FILE)) {
-      const content = fs.readFileSync(DATA_FILE, 'utf-8').trim();
+    if (fs.existsSync(dataFile)) {
+      const content = fs.readFileSync(dataFile, 'utf-8').trim();
       if (content) {
         const parsed = JSON.parse(content);
         if (parsed && parsed.account && Array.isArray(parsed.conversations)) {
@@ -479,46 +540,98 @@ function loadStore(): ServerDataStore {
     console.error('Error reading store file, initializing clean store:', err);
   }
   const clean = createCleanStore();
-  saveStore(clean);
+  fs.writeFileSync(dataFile, JSON.stringify(clean, null, 2), 'utf-8');
   return clean;
 }
 
-let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 function saveStore(data: ServerDataStore, immediate = false) {
+  const runtime = getSessionRuntime();
   if (immediate) {
-    if (saveDebounceTimer) {
-      clearTimeout(saveDebounceTimer);
-      saveDebounceTimer = null;
+    if (runtime.saveDebounceTimer) {
+      clearTimeout(runtime.saveDebounceTimer);
+      runtime.saveDebounceTimer = null;
     }
     try {
-      fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
+      fs.writeFileSync(runtime.dataFile, JSON.stringify(data, null, 2), 'utf-8');
     } catch (err) {
       console.error('Error writing store file:', err);
     }
     return;
   }
-  if (saveDebounceTimer) return;
-  saveDebounceTimer = setTimeout(() => {
-    saveDebounceTimer = null;
+  if (runtime.saveDebounceTimer) return;
+  runtime.saveDebounceTimer = setTimeout(() => {
+    runtime.saveDebounceTimer = null;
     try {
-      fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf-8');
+      fs.writeFileSync(runtime.dataFile, JSON.stringify(data, null, 2), 'utf-8');
     } catch (err) {
       console.error('Error writing store file:', err);
     }
   }, 400);
 }
 
-const store: ServerDataStore = loadStore();
+function createSessionRuntime(ownerId: string, id: string, dataDir: string): SessionRuntime {
+  for (const dir of [dataDir, path.join(dataDir, 'wa_auth'), path.join(dataDir, 'avatars')]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return {
+    id,
+    ownerId,
+    dataFile: path.join(dataDir, 'whatsapp_store.json'),
+    authDir: path.join(dataDir, 'wa_auth'),
+    avatarsDir: path.join(dataDir, 'avatars'),
+    store: loadStore(path.join(dataDir, 'whatsapp_store.json')),
+    waSocket: null,
+    currentRawQR: null,
+    currentQRDataUrl: null,
+    currentPairingCode: null,
+    pendingDisplayName: null,
+    isSocketStarting: false,
+    reconnectTimer: null,
+    isSocketReadyForPairing: false,
+    socketReadyWaiters: [],
+    lastPairingActivityAt: 0,
+    saveDebounceTimer: null,
+    missingAvatarCache: new Map(),
+    inflightAvatarFetches: new Map(),
+    enrichmentQueue: new Set(),
+    isRunningEnrichment: false,
+    lastFallbackSentMap: new Map(),
+    activeAutoReplyChats: new Set(),
+  };
+}
+
+defaultSession = createSessionRuntime('local', 'local', DATA_DIR);
+sessionRuntimes.set(defaultSession.ownerId, defaultSession);
+
+const store = new Proxy({} as ServerDataStore, {
+  get(_target, property) {
+    return Reflect.get(getSessionRuntime().store, property);
+  },
+  set(_target, property, value) {
+    return Reflect.set(getSessionRuntime().store, property, value);
+  },
+  has(_target, property) {
+    return Reflect.has(getSessionRuntime().store, property);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getSessionRuntime().store);
+  },
+  getOwnPropertyDescriptor(_target, property) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(getSessionRuntime().store, property);
+    return descriptor ? { ...descriptor, configurable: true } : undefined;
+  },
+});
 
 // Load any existing Baileys lid-mapping files from AUTH_DIR into store.lidToPn / pnToLid
 function hydrateLidMappingsFromAuthDir() {
   try {
-    if (!fs.existsSync(AUTH_DIR)) return;
-    const files = fs.readdirSync(AUTH_DIR);
+    const authDir = getSessionRuntime().authDir;
+    if (!fs.existsSync(authDir)) return;
+    const files = fs.readdirSync(authDir);
     for (const file of files) {
       if (file.startsWith('lid-mapping-') && file.endsWith('_reverse.json')) {
         const lidUser = file.replace(/^lid-mapping-/, '').replace(/_reverse\.json$/, '');
-        const raw = fs.readFileSync(path.join(AUTH_DIR, file), 'utf-8');
+        const raw = fs.readFileSync(path.join(authDir, file), 'utf-8');
         const pnUser = JSON.parse(raw);
         if (lidUser && typeof pnUser === 'string' && /^\d+$/.test(pnUser)) {
           store.lidToPn[lidUser] = pnUser;
@@ -529,7 +642,19 @@ function hydrateLidMappingsFromAuthDir() {
   } catch {}
 }
 
-hydrateLidMappingsFromAuthDir();
+sessionContext.run(defaultSession, hydrateLidMappingsFromAuthDir);
+
+function getOrCreateSessionRuntime(ownerId: string): SessionRuntime {
+  const existing = sessionRuntimes.get(ownerId);
+  if (existing) return existing;
+
+  const directoryKey = createHash('sha256').update(ownerId).digest('hex');
+  const dataDir = path.join(DATA_DIR, 'sessions', directoryKey);
+  const runtime = createSessionRuntime(ownerId, ownerId, dataDir);
+  sessionRuntimes.set(ownerId, runtime);
+  sessionContext.run(runtime, hydrateLidMappingsFromAuthDir);
+  return runtime;
+}
 
 // --- LID <-> PHONE NUMBER RESOLUTION & CONVERSATION MERGING ---
 
@@ -796,23 +921,6 @@ function resolveDisplayInfo(jid: string, altJid?: string, fallbackPushName?: str
 
 // --- BAILEYS WHATSAPP SOCKET & PROFILE PICTURE ENGINE ---
 
-let waSocket: any = null;
-let currentRawQR: string | null = null;
-let currentQRDataUrl: string | null = null;
-let currentPairingCode: string | null = null;
-let pendingDisplayName: string | null = null;
-let isSocketStarting = false;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let isSocketReadyForPairing = false;
-let socketReadyWaiters: Array<() => void> = [];
-let lastPairingActivityAt = 0;
-
-// Avatar caching & background enrichment queue
-const missingAvatarCache = new Map<string, number>(); // cacheKey -> timestamp
-const inflightAvatarFetches = new Map<string, Promise<Buffer | null>>();
-const enrichmentQueue = new Set<string>();
-let isRunningEnrichment = false;
-
 function getAvatarFileKey(jid: string): string {
   const norm = normalizeJid(jid);
   const pnDigits = getKnownPnDigitsForJid(norm);
@@ -826,7 +934,7 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
   if (!baseJid) return null;
 
   const fileKey = isMe ? `me_${extractDigits(store.account.phoneNumber) || 'account'}` : getAvatarFileKey(baseJid);
-  const diskPath = path.join(AVATARS_DIR, `${fileKey}.jpg`);
+  const diskPath = path.join(runtime.avatarsDir, `${fileKey}.jpg`);
 
   if (!forceRefresh && fs.existsSync(diskPath)) {
     try {
@@ -839,13 +947,13 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
   }
 
   if (!forceRefresh) {
-    const missingSince = missingAvatarCache.get(fileKey);
+    const missingSince = runtime.missingAvatarCache.get(fileKey);
     if (missingSince && Date.now() - missingSince < 5 * 60 * 1000) {
       return null;
     }
   }
 
-  if (!waSocket || !store.account.isConnected) {
+  if (!runtime.waSocket || !store.account.isConnected) {
     if (fs.existsSync(diskPath)) {
       try {
         return fs.readFileSync(diskPath);
@@ -854,7 +962,7 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
     return null;
   }
 
-  const existingInflight = inflightAvatarFetches.get(fileKey);
+  const existingInflight = runtime.inflightAvatarFetches.get(fileKey);
   if (existingInflight) return existingInflight;
 
   const task = (async (): Promise<Buffer | null> => {
@@ -879,7 +987,7 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
         // Try full image first, then preview thumbnail
         for (const picType of ['image', 'preview'] as const) {
           try {
-            const url = await waSocket.profilePictureUrl(candidateJid, picType, 7000);
+            const url = await runtime.waSocket.profilePictureUrl(candidateJid, picType, 7000);
             if (url && typeof url === 'string' && url.startsWith('http')) {
               resolvedUrl = url;
               break;
@@ -890,30 +998,31 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
       }
 
       if (!resolvedUrl) {
-        missingAvatarCache.set(fileKey, Date.now());
+        runtime.missingAvatarCache.set(fileKey, Date.now());
         return null;
       }
 
       const imgRes = await fetch(resolvedUrl);
       if (!imgRes.ok) {
-        missingAvatarCache.set(fileKey, Date.now());
+        runtime.missingAvatarCache.set(fileKey, Date.now());
         return null;
       }
 
       const arrayBuf = await imgRes.arrayBuffer();
       const buf = Buffer.from(arrayBuf);
       if (buf.length < 64) {
-        missingAvatarCache.set(fileKey, Date.now());
+        runtime.missingAvatarCache.set(fileKey, Date.now());
         return null;
       }
 
       fs.writeFileSync(diskPath, buf);
-      missingAvatarCache.delete(fileKey);
+      runtime.missingAvatarCache.delete(fileKey);
 
       const statMtime = Math.floor(fs.statSync(diskPath).mtimeMs);
+      const avatarApiPrefix = runtime.ownerId === 'local' ? '/api/avatar' : '/api/v1/avatar';
       let storeChanged = false;
       if (isMe) {
-        const nextUrl = `/api/avatar/me?v=${statMtime}`;
+        const nextUrl = `${avatarApiPrefix}/me?v=${statMtime}`;
         if (store.account.profilePic !== nextUrl) {
           store.account.profilePic = nextUrl;
           storeChanged = true;
@@ -921,7 +1030,7 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
       } else {
         const conv = findConversationForPeer(baseJid);
         if (conv) {
-          const nextUrl = `/api/avatar/${encodeURIComponent(conv.id)}?v=${statMtime}`;
+          const nextUrl = `${avatarApiPrefix}/${encodeURIComponent(conv.id)}?v=${statMtime}`;
           if (conv.avatarUrl !== nextUrl) {
             conv.avatarUrl = nextUrl;
             storeChanged = true;
@@ -929,7 +1038,7 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
         }
         const contact = findContactForPeer(baseJid);
         if (contact) {
-          const nextUrl = `/api/avatar/${encodeURIComponent(contact.id)}?v=${statMtime}`;
+          const nextUrl = `${avatarApiPrefix}/${encodeURIComponent(contact.id)}?v=${statMtime}`;
           if (contact.avatarUrl !== nextUrl) {
             contact.avatarUrl = nextUrl;
             storeChanged = true;
@@ -941,14 +1050,14 @@ async function fetchAndCacheAvatarBuffer(rawTarget: string, forceRefresh = false
       }
       return buf;
     } catch {
-      missingAvatarCache.set(fileKey, Date.now());
+      runtime.missingAvatarCache.set(fileKey, Date.now());
       return null;
     } finally {
-      inflightAvatarFetches.delete(fileKey);
+      runtime.inflightAvatarFetches.delete(fileKey);
     }
   })();
 
-  inflightAvatarFetches.set(fileKey, task);
+  runtime.inflightAvatarFetches.set(fileKey, task);
   return task;
 }
 
@@ -959,21 +1068,21 @@ function enqueueEnrichment(jids: string[]) {
   for (const j of jids) {
     const norm = j === 'me' ? 'me' : normalizeJid(j);
     if (norm && norm !== 'status@broadcast') {
-      enrichmentQueue.add(norm);
+      runtime.enrichmentQueue.add(norm);
     }
   }
   runEnrichmentWorker();
 }
 
 async function runEnrichmentWorker() {
-  if (isRunningEnrichment) return;
-  isRunningEnrichment = true;
+  if (runtime.isRunningEnrichment) return;
+  runtime.isRunningEnrichment = true;
 
   try {
-    while (enrichmentQueue.size > 0 && waSocket && store.account.isConnected) {
-      const nextJid = enrichmentQueue.values().next().value;
+    while (runtime.enrichmentQueue.size > 0 && runtime.waSocket && store.account.isConnected) {
+      const nextJid = runtime.enrichmentQueue.values().next().value;
       if (!nextJid) break;
-      enrichmentQueue.delete(nextJid);
+      runtime.enrichmentQueue.delete(nextJid);
 
       if (nextJid === 'me') {
         await fetchAndCacheAvatarBuffer('me');
@@ -983,9 +1092,9 @@ async function runEnrichmentWorker() {
       // 1. If @lid chat has no resolved phone number yet, query Baileys LIDMappingStore
       if (isLidJid(nextJid)) {
         const lidUser = extractUserPart(nextJid);
-        if (!store.lidToPn[lidUser] && waSocket?.signalRepository?.lidMapping) {
+        if (!store.lidToPn[lidUser] && runtime.waSocket?.signalRepository?.lidMapping) {
           try {
-            const pnJid = await waSocket.signalRepository.lidMapping.getPNForLID(nextJid);
+            const pnJid = await runtime.waSocket.signalRepository.lidMapping.getPNForLID(nextJid);
             if (pnJid) {
               registerLidPnMapping(nextJid, pnJid);
               saveStore(store);
@@ -995,11 +1104,11 @@ async function runEnrichmentWorker() {
       }
 
       // 2. If group chat is missing real group subject or participants, fetch groupMetadata
-      if (isGroupJid(nextJid) && typeof waSocket?.groupMetadata === 'function') {
+      if (isGroupJid(nextJid) && typeof runtime.waSocket?.groupMetadata === 'function') {
         const conv = findConversationForPeer(nextJid);
         if (conv && (!conv.name || conv.name === extractUserPart(nextJid) || conv.name === 'WhatsApp Group' || !conv.participants?.length)) {
           try {
-            const meta = await waSocket.groupMetadata(nextJid);
+            const meta = await runtime.waSocket.groupMetadata(nextJid);
             if (meta?.subject) {
               conv.name = meta.subject;
             }
@@ -1037,25 +1146,25 @@ async function runEnrichmentWorker() {
       await new Promise((r) => setTimeout(r, 220));
     }
   } finally {
-    isRunningEnrichment = false;
+    runtime.isRunningEnrichment = false;
   }
 }
 
 function notifySocketReady() {
-  isSocketReadyForPairing = true;
-  const waiters = socketReadyWaiters.splice(0, socketReadyWaiters.length);
+  runtime.isSocketReadyForPairing = true;
+  const waiters = runtime.socketReadyWaiters.splice(0, runtime.socketReadyWaiters.length);
   for (const resolve of waiters) {
     resolve();
   }
 }
 
 function waitForSocketReady(timeoutMs = 15000): Promise<void> {
-  if (isSocketReadyForPairing && waSocket) {
+  if (runtime.isSocketReadyForPairing && runtime.waSocket) {
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      socketReadyWaiters = socketReadyWaiters.filter((w) => w !== onReady);
+      runtime.socketReadyWaiters = runtime.socketReadyWaiters.filter((w) => w !== onReady);
       reject(new Error('Timed out waiting for WhatsApp pairing socket to initialize. Please try again.'));
     }, timeoutMs);
 
@@ -1063,7 +1172,7 @@ function waitForSocketReady(timeoutMs = 15000): Promise<void> {
       clearTimeout(timer);
       resolve();
     };
-    socketReadyWaiters.push(onReady);
+    runtime.socketReadyWaiters.push(onReady);
   });
 }
 
@@ -1107,8 +1216,8 @@ function generateDedupHash(chatId: string, sender: string, timestamp: number, co
 
 async function resetAuthDirectory() {
   try {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    fs.rmSync(runtime.authDir, { recursive: true, force: true });
+    fs.mkdirSync(runtime.authDir, { recursive: true });
   } catch (e) {
     console.error('Error clearing auth directory:', e);
   }
@@ -1242,33 +1351,33 @@ function upsertConversationFromChat(ch: any): any | null {
 }
 
 async function startWhatsAppSocket(forceFreshAuth = false) {
-  if (isSocketStarting) return;
-  isSocketStarting = true;
-  isSocketReadyForPairing = false;
+  if (runtime.isSocketStarting) return;
+  runtime.isSocketStarting = true;
+  runtime.isSocketReadyForPairing = false;
 
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = null;
   }
 
   try {
-    if (waSocket) {
+    if (runtime.waSocket) {
       try {
-        waSocket.ev?.removeAllListeners?.('connection.update');
-        waSocket.end(undefined);
+        runtime.waSocket.ev?.removeAllListeners?.();
+        runtime.waSocket.end(undefined);
       } catch {}
-      waSocket = null;
+      runtime.waSocket = null;
     }
 
     if (forceFreshAuth) {
       await resetAuthDirectory();
-      currentRawQR = null;
-      currentQRDataUrl = null;
-      currentPairingCode = null;
+      runtime.currentRawQR = null;
+      runtime.currentQRDataUrl = null;
+      runtime.currentPairingCode = null;
     }
 
     const logger = pino({ level: 'silent' });
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { state, saveCreds } = await useMultiFileAuthState(runtime.authDir);
     hydrateLidMappingsFromAuthDir();
 
     let version: [number, number, number] = [2, 3000, 1020608496];
@@ -1291,34 +1400,34 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
       keepAliveIntervalMs: 25000,
     });
 
-    waSocket = sock;
+    runtime.waSocket = sock;
 
     sock.ev.on('creds.update', () => {
       if (state.creds.me) {
-        lastPairingActivityAt = Date.now();
+        runtime.lastPairingActivityAt = Date.now();
       }
       saveCreds();
       hydrateLidMappingsFromAuthDir();
     });
 
     sock.ev.on('connection.update', async (update: any) => {
-      if (sock !== waSocket) return;
+      if (sock !== runtime.waSocket) return;
       const { connection, lastDisconnect, qr, isNewLogin } = update;
 
       if (isNewLogin) {
-        lastPairingActivityAt = Date.now();
-        currentRawQR = null;
-        currentQRDataUrl = null;
-        currentPairingCode = null;
+        runtime.lastPairingActivityAt = Date.now();
+        runtime.currentRawQR = null;
+        runtime.currentQRDataUrl = null;
+        runtime.currentPairingCode = null;
         store.account.connectionState = 'reconnecting';
         store.syncProgress.currentPhase = 'QR scanned. Completing encrypted WhatsApp handshake...';
         saveStore(store);
       }
 
       if (qr) {
-        currentRawQR = qr;
+        runtime.currentRawQR = qr;
         try {
-          currentQRDataUrl = await QRCode.toDataURL(qr, {
+          runtime.currentQRDataUrl = await QRCode.toDataURL(qr, {
             errorCorrectionLevel: 'M',
             margin: 2,
             width: 320,
@@ -1334,11 +1443,11 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
       }
 
       if (connection === 'open') {
-        lastPairingActivityAt = 0;
-        currentRawQR = null;
-        currentQRDataUrl = null;
-        currentPairingCode = null;
-        isSocketReadyForPairing = true;
+        runtime.lastPairingActivityAt = 0;
+        runtime.currentRawQR = null;
+        runtime.currentQRDataUrl = null;
+        runtime.currentPairingCode = null;
+        runtime.isSocketReadyForPairing = true;
 
         const meObj: any = sock?.user || state.creds.me || {};
         const rawUserId = normalizeJid(meObj.id || '');
@@ -1349,13 +1458,13 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
 
         const formattedPhone = formatPhoneDisplay(meObj.phoneNumber || rawUserId);
         const name =
-          pendingDisplayName ||
+          runtime.pendingDisplayName ||
           meObj.name ||
           meObj.notify ||
           state.creds.me?.name ||
           formattedPhone ||
           'WhatsApp Account';
-        pendingDisplayName = null;
+        runtime.pendingDisplayName = null;
 
         store.account.isConnected = true;
         store.account.connectionState = 'connected';
@@ -1378,7 +1487,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
       }
 
       if (connection === 'close') {
-        isSocketReadyForPairing = false;
+        runtime.isSocketReadyForPairing = false;
         const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
         const isLoggedOut =
           statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
@@ -1387,26 +1496,26 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
         store.account.isConnected = false;
 
         if (isLoggedOut) {
-          lastPairingActivityAt = 0;
-          currentRawQR = null;
-          currentQRDataUrl = null;
-          currentPairingCode = null;
+          runtime.lastPairingActivityAt = 0;
+          runtime.currentRawQR = null;
+          runtime.currentQRDataUrl = null;
+          runtime.currentPairingCode = null;
           store.account.connectionState = 'disconnected';
           await resetAuthDirectory();
           saveStore(store, true);
-          reconnectTimer = setTimeout(() => {
+          runtime.reconnectTimer = setTimeout(() => {
             startWhatsAppSocket(false);
           }, 800);
         } else {
           if (isRestartRequired) {
-            lastPairingActivityAt = Date.now();
+            runtime.lastPairingActivityAt = Date.now();
           }
           store.account.connectionState = 'reconnecting';
-          currentRawQR = null;
-          currentQRDataUrl = null;
+          runtime.currentRawQR = null;
+          runtime.currentQRDataUrl = null;
           saveStore(store);
           const delayMs = isRestartRequired ? 250 : 1500;
-          reconnectTimer = setTimeout(() => {
+          runtime.reconnectTimer = setTimeout(() => {
             startWhatsAppSocket(false);
           }, delayMs);
         }
@@ -1799,14 +1908,11 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
     store.account.connectionState = 'disconnected';
     saveStore(store);
   } finally {
-    isSocketStarting = false;
+    runtime.isSocketStarting = false;
   }
 }
 
 // --- PURE KEYWORD & FALLBACK AUTO-REPLY ENGINE ---
-
-const lastFallbackSentMap = new Map<string, number>(); // chatId -> timestamp
-const activeAutoReplyChats = new Set<string>();
 
 function normalizeKeywordText(input: string): string {
   return String(input || '')
@@ -1888,7 +1994,7 @@ function evaluateKeywordAndFallback(
   if (config.fallbackEnabled && config.fallbackMessage?.trim()) {
     const cooldownMins = Number(config.fallbackCooldownMinutes) || 0;
     if (enforceCooldown && chatId && cooldownMins > 0) {
-      const lastSent = lastFallbackSentMap.get(chatId) || 0;
+      const lastSent = runtime.lastFallbackSentMap.get(chatId) || 0;
       if (Date.now() - lastSent < cooldownMins * 60 * 1000) {
         return {
           shouldReply: false,
@@ -1901,7 +2007,7 @@ function evaluateKeywordAndFallback(
     }
 
     if (enforceCooldown && chatId) {
-      lastFallbackSentMap.set(chatId, Date.now());
+      runtime.lastFallbackSentMap.set(chatId, Date.now());
     }
 
     return {
@@ -1929,8 +2035,8 @@ async function handleKeywordOrFallbackAutoReply(
   incomingContent: string
 ) {
   const lockKey = conv.id;
-  if (activeAutoReplyChats.has(lockKey)) return;
-  activeAutoReplyChats.add(lockKey);
+  if (runtime.activeAutoReplyChats.has(lockKey)) return;
+  runtime.activeAutoReplyChats.add(lockKey);
 
   try {
     const decision = evaluateKeywordAndFallback(
@@ -1946,18 +2052,18 @@ async function handleKeywordOrFallbackAutoReply(
     }
 
     const delayMs = Math.max(300, (store.aiConfig.typingDelaySeconds ?? 1) * 1000);
-    if (waSocket && store.account.isConnected) {
+    if (runtime.waSocket && store.account.isConnected) {
       try {
-        await waSocket.sendPresenceUpdate('composing', sendToJid);
+        await runtime.waSocket.sendPresenceUpdate('composing', sendToJid);
       } catch {}
     }
 
     await new Promise((resolve) => setTimeout(resolve, delayMs));
 
-    if (waSocket && store.account.isConnected) {
-      await waSocket.sendMessage(sendToJid, { text: decision.replyText });
+    if (runtime.waSocket && store.account.isConnected) {
+      await runtime.waSocket.sendMessage(sendToJid, { text: decision.replyText });
       try {
-        await waSocket.sendPresenceUpdate('paused', sendToJid);
+        await runtime.waSocket.sendPresenceUpdate('paused', sendToJid);
       } catch {}
     }
 
@@ -2002,18 +2108,22 @@ async function handleKeywordOrFallbackAutoReply(
   } catch (err) {
     console.error('Error sending keyword/fallback auto-reply:', err);
   } finally {
-    activeAutoReplyChats.delete(lockKey);
+    runtime.activeAutoReplyChats.delete(lockKey);
   }
 }
 
 // Start WhatsApp Socket immediately
 startWhatsAppSocket();
+for (const ownerId of new Set(apiTokens.map((token) => token.ownerId))) {
+  const session = getOrCreateSessionRuntime(ownerId);
+  sessionContext.run(session, () => startWhatsAppSocket());
+}
 
 // --- REST API ENDPOINTS ---
 
 app.get('/api/api-tokens', requireLocalRequest, (_req, res) => {
   res.json({
-    tokens: apiTokens.map(({ id, name, createdAt, lastUsedAt }) => ({ id, name, createdAt, lastUsedAt })),
+    tokens: apiTokens.map(({ id, name, ownerId, createdAt, lastUsedAt }) => ({ id, name, ownerId, createdAt, lastUsedAt })),
   });
 });
 
@@ -2023,11 +2133,17 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
     return res.status(400).json({ error: 'Token name must be between 1 and 80 characters.' });
   }
 
+  const requestedOwnerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : '';
+  if (requestedOwnerId && requestedOwnerId !== 'local' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestedOwnerId)) {
+    return res.status(400).json({ error: 'ownerId must be a valid user ID returned when creating a token.' });
+  }
+
   const token = `wsh_${randomBytes(32).toString('hex')}`;
   const record: ApiTokenRecord = {
     id: randomUUID(),
     name,
     hash: createHash('sha256').update(token).digest('hex'),
+    ownerId: requestedOwnerId || randomUUID(),
     createdAt: Date.now(),
     lastUsedAt: null,
   };
@@ -2041,9 +2157,12 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
     return res.status(500).json({ error: 'Could not save API token. Check the server data directory.' });
   }
 
+  const session = getOrCreateSessionRuntime(record.ownerId);
+  sessionContext.run(session, () => startWhatsAppSocket());
+
   res.status(201).json({
     token,
-    tokenInfo: { id: record.id, name: record.name, createdAt: record.createdAt, lastUsedAt: record.lastUsedAt },
+    tokenInfo: { id: record.id, name: record.name, ownerId: record.ownerId, createdAt: record.createdAt, lastUsedAt: record.lastUsedAt },
   });
 });
 
@@ -2058,6 +2177,28 @@ app.delete('/api/api-tokens/:id', requireLocalRequest, (req, res) => {
     apiTokens.splice(tokenIndex, 0, revokedToken);
     console.error('Could not revoke API token:', error);
     return res.status(500).json({ error: 'Could not revoke API token. Check the server data directory.' });
+  }
+
+  if (revokedToken.ownerId !== 'local' && !apiTokens.some((record) => record.ownerId === revokedToken.ownerId)) {
+    const session = sessionRuntimes.get(revokedToken.ownerId);
+    if (session) {
+      sessionContext.run(session, () => {
+        if (runtime.reconnectTimer) clearTimeout(runtime.reconnectTimer);
+        runtime.reconnectTimer = null;
+        if (runtime.waSocket) {
+          runtime.waSocket.ev?.removeAllListeners?.();
+          runtime.waSocket.end(new Error('API token revoked'));
+          runtime.waSocket = null;
+        }
+        runtime.currentRawQR = null;
+        runtime.currentQRDataUrl = null;
+        runtime.currentPairingCode = null;
+        runtime.isSocketReadyForPairing = false;
+        store.account.isConnected = false;
+        store.account.connectionState = 'disconnected';
+        saveStore(store, true);
+      });
+    }
   }
   res.json({ success: true });
 });
@@ -2093,19 +2234,31 @@ app.post('/api/v1/messages/send', requireApiToken, async (req, res) => {
   return sendMessageToChat({ body: { ...body, chatId, content, messageType, attachment } }, res, true);
 });
 
+app.use('/api', (req, res, next) => {
+  if (isVersionedApiRequest(req)) {
+    return next();
+  }
+  return requireLocalRequest(req, res, next);
+});
+
 // 1. System Status
-app.get('/api/status', (_req, res) => {
-  res.json({
+app.get(['/api/status', '/api/v1/status'], requireApiToken, (req, res) => {
+  const response: Record<string, unknown> = {
     account: store.account,
     syncProgress: store.syncProgress,
     aiConfig: store.aiConfig,
     activeContactsCount: store.contacts.length,
     activeConversationsCount: store.conversations.length,
-  });
+  };
+  if (req.path.startsWith('/api/v1/')) {
+    response.ownerId = runtime.ownerId;
+    response.sessionId = runtime.id;
+  }
+  res.json(response);
 });
 
 // 2. Real WhatsApp Avatar Proxy & Cache
-app.get('/api/avatar/:jid', async (req, res) => {
+app.get(['/api/avatar/:jid', '/api/v1/avatar/:jid'], requireApiToken, async (req, res) => {
   const jid = decodeURIComponent(req.params.jid || '');
   const forceRefresh = req.query.refresh === '1';
   if (!jid) {
@@ -2123,22 +2276,22 @@ app.get('/api/avatar/:jid', async (req, res) => {
 });
 
 // 3. Get Live WhatsApp Web QR Code
-app.get('/api/auth/qr', async (req, res) => {
+app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) => {
   const forceRefresh = req.query.refresh === 'true';
   const isHandshakeInProgress =
     !store.account.isConnected &&
     (store.account.connectionState === 'reconnecting' ||
-      reconnectTimer !== null ||
-      (Boolean(waSocket?.authState?.creds?.me) && Date.now() - lastPairingActivityAt < 45000));
+      runtime.reconnectTimer !== null ||
+      (Boolean(runtime.waSocket?.authState?.creds?.me) && Date.now() - runtime.lastPairingActivityAt < 45000));
 
   if (forceRefresh && !store.account.isConnected && !isHandshakeInProgress) {
-    lastPairingActivityAt = 0;
+    runtime.lastPairingActivityAt = 0;
     await startWhatsAppSocket(true);
-  } else if (!waSocket && !store.account.isConnected && !isSocketStarting && reconnectTimer === null) {
+  } else if (!runtime.waSocket && !store.account.isConnected && !runtime.isSocketStarting && runtime.reconnectTimer === null) {
     startWhatsAppSocket(false);
   }
 
-  if (!currentQRDataUrl && !store.account.isConnected && !isHandshakeInProgress) {
+  if (!runtime.currentQRDataUrl && !store.account.isConnected && !isHandshakeInProgress) {
     try {
       await waitForSocketReady(2500);
     } catch {}
@@ -2147,14 +2300,14 @@ app.get('/api/auth/qr', async (req, res) => {
   res.json({
     isConnected: store.account.isConnected,
     connectionState: isHandshakeInProgress ? 'reconnecting' : store.account.connectionState,
-    qrDataUrl: isHandshakeInProgress ? null : currentQRDataUrl,
-    pairingCode: isHandshakeInProgress ? null : currentPairingCode,
+    qrDataUrl: isHandshakeInProgress ? null : runtime.currentQRDataUrl,
+    pairingCode: isHandshakeInProgress ? null : runtime.currentPairingCode,
     expiresInSeconds: 60,
   });
 });
 
 // 4. Request Official WhatsApp 8-Character Pairing Code
-app.post('/api/auth/pairing-code', async (req, res) => {
+app.post(['/api/auth/pairing-code', '/api/v1/auth/pairing-code'], requireApiToken, async (req, res) => {
   const { phoneNumber, displayName } = req.body;
   if (!phoneNumber) {
     return res.status(400).json({ error: 'Phone number is required' });
@@ -2168,15 +2321,15 @@ app.post('/api/auth/pairing-code', async (req, res) => {
   }
 
   if (displayName?.trim()) {
-    pendingDisplayName = displayName.trim();
+    runtime.pendingDisplayName = displayName.trim();
   }
 
   try {
     const needsFreshSocket =
-      !waSocket ||
-      waSocket.authState?.creds?.registered ||
-      Boolean(waSocket.authState?.creds?.pairingCode) ||
-      Boolean(waSocket.authState?.creds?.me);
+      !runtime.waSocket ||
+      runtime.waSocket.authState?.creds?.registered ||
+      Boolean(runtime.waSocket.authState?.creds?.pairingCode) ||
+      Boolean(runtime.waSocket.authState?.creds?.me);
 
     if (needsFreshSocket) {
       await startWhatsAppSocket(true);
@@ -2184,17 +2337,17 @@ app.post('/api/auth/pairing-code', async (req, res) => {
 
     await waitForSocketReady(15000);
 
-    if (!waSocket || typeof waSocket.requestPairingCode !== 'function') {
+    if (!runtime.waSocket || typeof runtime.waSocket.requestPairingCode !== 'function') {
       throw new Error('WhatsApp companion socket is not ready. Please try again.');
     }
 
-    const rawCode = await waSocket.requestPairingCode(cleanPhone);
+    const rawCode = await runtime.waSocket.requestPairingCode(cleanPhone);
     if (!rawCode) {
       throw new Error('WhatsApp server did not return a pairing code.');
     }
 
     const formattedCode = formatPairingCode(rawCode);
-    currentPairingCode = formattedCode;
+    runtime.currentPairingCode = formattedCode;
     store.account.connectionState = 'connecting';
     saveStore(store);
 
@@ -2208,16 +2361,16 @@ app.post('/api/auth/pairing-code', async (req, res) => {
 });
 
 // 5. Disconnect WhatsApp Session
-app.post('/api/auth/disconnect', async (_req, res) => {
+app.post(['/api/auth/disconnect', '/api/v1/auth/disconnect'], requireApiToken, async (_req, res) => {
   try {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
+    if (runtime.reconnectTimer) {
+      clearTimeout(runtime.reconnectTimer);
+      runtime.reconnectTimer = null;
     }
 
-    if (waSocket) {
-      const sockToClose = waSocket;
-      waSocket = null;
+    if (runtime.waSocket) {
+      const sockToClose = runtime.waSocket;
+      runtime.waSocket = null;
       sockToClose.ev?.removeAllListeners?.('connection.update');
       await sockToClose.logout().catch(() => {});
       try {
@@ -2226,13 +2379,13 @@ app.post('/api/auth/disconnect', async (_req, res) => {
     }
 
     await resetAuthDirectory();
-    missingAvatarCache.clear();
-    enrichmentQueue.clear();
+    runtime.missingAvatarCache.clear();
+    runtime.enrichmentQueue.clear();
 
-    currentRawQR = null;
-    currentQRDataUrl = null;
-    currentPairingCode = null;
-    isSocketReadyForPairing = false;
+    runtime.currentRawQR = null;
+    runtime.currentQRDataUrl = null;
+    runtime.currentPairingCode = null;
+    runtime.isSocketReadyForPairing = false;
 
     store.account = {
       id: '',
@@ -2261,13 +2414,13 @@ app.post('/api/auth/disconnect', async (_req, res) => {
 });
 
 // 6. Trigger Sync & Profile/Number Enrichment Pass
-app.post('/api/sync/start', async (_req, res) => {
+app.post(['/api/sync/start', '/api/v1/sync/start'], requireApiToken, async (_req, res) => {
   if (!store.account.isConnected) {
     return res.status(400).json({ error: 'WhatsApp account is not linked yet.' });
   }
 
   hydrateLidMappingsFromAuthDir();
-  missingAvatarCache.clear();
+  runtime.missingAvatarCache.clear();
 
   // Re-apply any newly discovered LID -> PN mappings to conversations
   for (const conv of store.conversations) {
@@ -2295,12 +2448,12 @@ app.post('/api/sync/start', async (_req, res) => {
 });
 
 // 7. Get Conversations
-app.get('/api/conversations', (_req, res) => {
+app.get(['/api/conversations', '/api/v1/conversations'], requireApiToken, (_req, res) => {
   res.json({ conversations: store.conversations });
 });
 
 // 8. Get Paginated Messages for Conversation
-app.get('/api/conversations/:id/messages', (req, res) => {
+app.get(['/api/conversations/:id/messages', '/api/v1/conversations/:id/messages'], requireApiToken, (req, res) => {
   const { id } = req.params;
   const page = parseInt(req.query.page as string, 10) || 1;
   const limit = parseInt(req.query.limit as string, 10) || 25;
@@ -2537,7 +2690,7 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
   let sentMessageId: string | undefined;
 
   // Forward to real WhatsApp socket if connected
-  if (waSocket && store.account.isConnected && targetWaJid && targetWaJid.includes('@')) {
+  if (runtime.waSocket && store.account.isConnected && targetWaJid && targetWaJid.includes('@')) {
     try {
       if (normalizedAttachment?.dataBase64) {
         const rawBase64 = normalizedAttachment.dataBase64.includes(',')
@@ -2545,26 +2698,26 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
           : normalizedAttachment.dataBase64;
         const buffer = Buffer.from(rawBase64, 'base64');
         if (normalizedAttachment.type === 'image') {
-          const sentMessage = await waSocket.sendMessage(targetWaJid, {
+          const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
             image: buffer,
             caption: textBody || undefined,
           });
           sentMessageId = sentMessage?.key?.id;
         } else if (normalizedAttachment.type === 'audio') {
-          const sentMessage = await waSocket.sendMessage(targetWaJid, {
+          const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
             audio: buffer,
             mimetype: normalizedAttachment.mimeType || 'audio/mpeg',
           });
           sentMessageId = sentMessage?.key?.id;
         } else if (normalizedAttachment.type === 'video') {
-          const sentMessage = await waSocket.sendMessage(targetWaJid, {
+          const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
             video: buffer,
             mimetype: normalizedAttachment.mimeType || 'video/mp4',
             caption: textBody || undefined,
           });
           sentMessageId = sentMessage?.key?.id;
         } else {
-          const sentMessage = await waSocket.sendMessage(targetWaJid, {
+          const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
             document: buffer,
             fileName: normalizedAttachment.fileName || 'document',
             mimetype: normalizedAttachment.mimeType || 'application/octet-stream',
@@ -2573,10 +2726,10 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
           sentMessageId = sentMessage?.key?.id;
         }
       } else if (messageType === 'option_select') {
-        const sentMessage = await waSocket.sendMessage(targetWaJid, buildInteractiveOptionPayload(textBody || 'Choose an option'));
+        const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, buildInteractiveOptionPayload(textBody || 'Choose an option'));
         sentMessageId = sentMessage?.key?.id;
       } else if (messageType === 'location' && locationPayload) {
-        const sentMessage = await waSocket.sendMessage(targetWaJid, {
+        const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
           location: {
             degreesLatitude: locationPayload.latitude,
             degreesLongitude: locationPayload.longitude,
@@ -2588,7 +2741,7 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
       } else if (messageType === 'contact' && contactPayload) {
         const phoneDigits = contactPayload.phone.replace(/\D/g, '');
         const vcardName = contactPayload.name.replace(/[\r\n;]/g, ' ').trim();
-        const sentMessage = await waSocket.sendMessage(targetWaJid, {
+        const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, {
           contacts: {
             displayName: vcardName,
             contacts: [
@@ -2600,7 +2753,7 @@ async function sendMessageToChat(req: any, res: any, requireDelivery = false) {
         });
         sentMessageId = sentMessage?.key?.id;
       } else {
-        const sentMessage = await waSocket.sendMessage(targetWaJid, { text: textBody });
+        const sentMessage = await runtime.waSocket.sendMessage(targetWaJid, { text: textBody });
         sentMessageId = sentMessage?.key?.id;
       }
       newMessage.status = 'delivered' as any;
