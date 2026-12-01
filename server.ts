@@ -4,7 +4,7 @@ import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'url';
@@ -2272,16 +2272,40 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
   }
 
   const requestedOwnerId = typeof req.body?.ownerId === 'string' ? req.body.ownerId.trim() : '';
-  if (requestedOwnerId && requestedOwnerId !== 'local' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestedOwnerId)) {
-    return res.status(400).json({ error: 'ownerId must be a valid user ID returned when creating a token.' });
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(requestedOwnerId) ||
+    requestedOwnerId.toLowerCase() === 'local'
+  ) {
+    return res.status(400).json({
+      error: 'Tenant ID must be 1-64 letters, numbers, dots, underscores, or hyphens, and cannot be "local".',
+    });
+  }
+  if (apiTokens.some((record) => record.ownerId === requestedOwnerId)) {
+    return res.status(409).json({ error: 'This tenant ID is already in use. Choose a unique tenant ID.' });
   }
 
-  const token = `wsh_${randomBytes(32).toString('hex')}`;
+  const token = typeof req.body?.token === 'string' ? req.body.token : '';
+  if (
+    token.length < 64 ||
+    token.length > 256 ||
+    !/^[A-Za-z0-9_-]+$/.test(token) ||
+    new Set(token).size < 20
+  ) {
+    return res.status(400).json({
+      error: 'API token must be 64-256 characters, use only letters, numbers, "_" or "-", and contain at least 20 distinct characters.',
+    });
+  }
+
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  if (apiTokens.some((record) => record.hash === tokenHash)) {
+    return res.status(409).json({ error: 'This API token already exists. Choose a different token value.' });
+  }
+
   const record: ApiTokenRecord = {
     id: randomUUID(),
     name,
-    hash: createHash('sha256').update(token).digest('hex'),
-    ownerId: requestedOwnerId || randomUUID(),
+    hash: tokenHash,
+    ownerId: requestedOwnerId,
     createdAt: Date.now(),
     lastUsedAt: null,
   };
