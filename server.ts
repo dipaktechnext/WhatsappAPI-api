@@ -222,7 +222,7 @@ function validateNewTenantCredentials(
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(token);
   const isLegacyRandomToken = /^wsh_[0-9a-f]{64}$/i.test(token);
   const isLongHighEntropyToken =
-    token.length >= 64 &&
+    token.length >= 30 &&
     token.length <= 256 &&
     /^[A-Za-z0-9_-]+$/.test(token) &&
     new Set(token).size >= 20;
@@ -232,7 +232,7 @@ function validateNewTenantCredentials(
   ) {
     return {
       status: 400,
-      error: 'API token must be a UUIDv4, an existing wsh_ plus 64-hex token, or 64-256 URL-safe characters with at least 20 distinct characters. It must differ from the tenant ID.',
+      error: 'API token must be a UUIDv4, an existing wsh_ plus 64-hex token, or 30-256 URL-safe characters with at least 20 distinct characters. It must differ from the tenant ID.',
     };
   }
 
