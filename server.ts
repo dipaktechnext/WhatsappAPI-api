@@ -132,6 +132,7 @@ interface SessionRuntime {
   isSocketStarting: boolean;
   nextSocketAttemptAt: number;
   qrSubscribers: Set<(status: QRConnectionStatus) => void>;
+  pairingHandshakeTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   isSocketReadyForPairing: boolean;
   socketReadyWaiters: Array<() => void>;
@@ -261,6 +262,36 @@ function notifyQRSubscribers() {
   for (const subscriber of runtime.qrSubscribers) {
     subscriber(status);
   }
+}
+
+function clearPairingHandshakeTimer() {
+  if (runtime.pairingHandshakeTimer) {
+    clearTimeout(runtime.pairingHandshakeTimer);
+    runtime.pairingHandshakeTimer = null;
+  }
+}
+
+function schedulePairingHandshakeRecovery() {
+  if (runtime.pairingHandshakeTimer) return;
+  runtime.pairingHandshakeTimer = setTimeout(() => {
+    runtime.pairingHandshakeTimer = null;
+    if (
+      store.account.isConnected ||
+      runtime.currentQRDataUrl ||
+      !runtime.lastPairingActivityAt
+    ) {
+      return;
+    }
+
+    if (runtime.isSocketStarting) {
+      schedulePairingHandshakeRecovery();
+      return;
+    }
+
+    console.error('WhatsApp pairing handshake timed out; restarting with fresh QR credentials.');
+    runtime.lastPairingActivityAt = 0;
+    void startWhatsAppSocket(true);
+  }, 45000);
 }
 
 const runtime = new Proxy({} as SessionRuntime, {
@@ -652,6 +683,7 @@ function createSessionRuntime(ownerId: string, id: string, dataDir: string): Ses
     isSocketStarting: false,
     nextSocketAttemptAt: 0,
     qrSubscribers: new Set(),
+    pairingHandshakeTimer: null,
     reconnectTimer: null,
     isSocketReadyForPairing: false,
     socketReadyWaiters: [],
@@ -1486,6 +1518,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
 
       if (isNewLogin) {
         runtime.lastPairingActivityAt = Date.now();
+        schedulePairingHandshakeRecovery();
         runtime.currentRawQR = null;
         runtime.currentQRDataUrl = null;
         runtime.currentPairingCode = null;
@@ -1495,6 +1528,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
       }
 
       if (qr) {
+        clearPairingHandshakeTimer();
         runtime.currentRawQR = qr;
         try {
           runtime.currentQRDataUrl = await QRCode.toDataURL(qr, {
@@ -1513,6 +1547,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
       }
 
       if (connection === 'open') {
+        clearPairingHandshakeTimer();
         runtime.lastPairingActivityAt = 0;
         runtime.currentRawQR = null;
         runtime.currentQRDataUrl = null;
@@ -1564,8 +1599,18 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
         const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
 
         store.account.isConnected = false;
+        const disconnectMessage =
+          lastDisconnect?.error instanceof Error ? lastDisconnect.error.message : '';
+        console.error('WhatsApp connection closed:', {
+          statusCode: statusCode ?? null,
+          message: disconnectMessage || 'No disconnect message provided',
+        });
+        store.syncProgress.error = statusCode
+          ? `WhatsApp connection closed with status ${statusCode}.`
+          : 'WhatsApp connection closed; attempting to reconnect.';
 
         if (isLoggedOut) {
+          clearPairingHandshakeTimer();
           runtime.lastPairingActivityAt = 0;
           runtime.currentRawQR = null;
           runtime.currentQRDataUrl = null;
@@ -1579,6 +1624,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
         } else {
           if (isRestartRequired) {
             runtime.lastPairingActivityAt = Date.now();
+            schedulePairingHandshakeRecovery();
           }
           store.account.connectionState = 'reconnecting';
           runtime.currentRawQR = null;
