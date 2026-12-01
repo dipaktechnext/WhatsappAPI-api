@@ -4,7 +4,7 @@ import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
-import { createHash, randomUUID, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'url';
@@ -2333,6 +2333,68 @@ for (const ownerId of new Set(apiTokens.map((token) => token.ownerId))) {
 
 // --- REST API ENDPOINTS ---
 
+app.get('/api/v1/api-tokens', requireApiToken, (_req, res) => {
+  res.json({
+    tokens: apiTokens
+      .filter((record) => record.ownerId === runtime.ownerId)
+      .map(({ id, name, ownerId, createdAt, lastUsedAt }) => ({ id, name, ownerId, createdAt, lastUsedAt })),
+  });
+});
+
+app.post('/api/v1/api-tokens', requireApiToken, (req, res) => {
+  if (runtime.ownerId === 'local') {
+    return res.status(403).json({ error: 'Local sessions cannot create tenant API tokens.' });
+  }
+
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!name || name.length > 80) {
+    return res.status(400).json({ error: 'Token name must be between 1 and 80 characters.' });
+  }
+
+  let token: string;
+  let tokenHash: string;
+  do {
+    token = randomBytes(48).toString('base64url');
+    tokenHash = createHash('sha256').update(token).digest('hex');
+  } while (apiTokens.some((record) => record.hash === tokenHash));
+
+  const connectionEstablished =
+    store.account.isConnected ||
+    Boolean(store.account.id || store.account.phoneNumber || store.syncProgress.lastSuccessTimestamp) ||
+    apiTokens.some(
+      (record) => record.ownerId === runtime.ownerId && record.connectionEstablished === true
+    );
+  const record: ApiTokenRecord = {
+    id: randomUUID(),
+    name,
+    hash: tokenHash,
+    ownerId: runtime.ownerId,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    connectionEstablished,
+  };
+  apiTokens.unshift(record);
+
+  try {
+    saveApiTokens();
+  } catch (error) {
+    apiTokens.shift();
+    console.error('Could not save newly created tenant API token:', error);
+    return res.status(500).json({ error: 'Could not save API token. Check the server data directory.' });
+  }
+
+  res.status(201).json({
+    token,
+    tokenInfo: {
+      id: record.id,
+      name: record.name,
+      ownerId: record.ownerId,
+      createdAt: record.createdAt,
+      lastUsedAt: record.lastUsedAt,
+    },
+  });
+});
+
 app.get('/api/api-tokens', requireLocalRequest, (_req, res) => {
   res.json({
     tokens: apiTokens.map(({ id, name, ownerId, createdAt, lastUsedAt }) => ({ id, name, ownerId, createdAt, lastUsedAt })),
@@ -2427,17 +2489,14 @@ app.post(['/api/tenant/register', '/api/v1/tenant/register'], (req, res) => {
   });
 });
 
-app.delete('/api/api-tokens/:id', requireLocalRequest, (req, res) => {
-  const tokenIndex = apiTokens.findIndex((record) => record.id === req.params.id);
-  if (tokenIndex === -1) return res.status(404).json({ error: 'API token not found.' });
-
+function revokeApiTokenAtIndex(tokenIndex: number): boolean {
   const [revokedToken] = apiTokens.splice(tokenIndex, 1);
   try {
     saveApiTokens();
   } catch (error) {
     apiTokens.splice(tokenIndex, 0, revokedToken);
     console.error('Could not revoke API token:', error);
-    return res.status(500).json({ error: 'Could not revoke API token. Check the server data directory.' });
+    return false;
   }
 
   if (revokedToken.ownerId !== 'local' && !apiTokens.some((record) => record.ownerId === revokedToken.ownerId)) {
@@ -2460,6 +2519,26 @@ app.delete('/api/api-tokens/:id', requireLocalRequest, (req, res) => {
         saveStore(store, true);
       });
     }
+  }
+  return true;
+}
+
+app.delete('/api/v1/api-tokens/:id', requireApiToken, (req, res) => {
+  const tokenIndex = apiTokens.findIndex(
+    (record) => record.id === req.params.id && record.ownerId === runtime.ownerId
+  );
+  if (tokenIndex === -1) return res.status(404).json({ error: 'API token not found.' });
+  if (!revokeApiTokenAtIndex(tokenIndex)) {
+    return res.status(500).json({ error: 'Could not revoke API token. Check the server data directory.' });
+  }
+  res.json({ success: true });
+});
+
+app.delete('/api/api-tokens/:id', requireLocalRequest, (req, res) => {
+  const tokenIndex = apiTokens.findIndex((record) => record.id === req.params.id);
+  if (tokenIndex === -1) return res.status(404).json({ error: 'API token not found.' });
+  if (!revokeApiTokenAtIndex(tokenIndex)) {
+    return res.status(500).json({ error: 'Could not revoke API token. Check the server data directory.' });
   }
   res.json({ success: true });
 });
