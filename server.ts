@@ -130,7 +130,6 @@ interface SessionRuntime {
   currentPairingCode: string | null;
   pendingDisplayName: string | null;
   isSocketStarting: boolean;
-  socketStartedAt: number;
   nextSocketAttemptAt: number;
   qrSubscribers: Set<(status: QRConnectionStatus) => void>;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -231,7 +230,7 @@ function getQRConnectionStatus(): QRConnectionStatus {
   const isHandshakeInProgress =
     !store.account.isConnected &&
     !runtime.currentQRDataUrl &&
-    (runtime.reconnectTimer !== null || recentPairingHandshake);
+    recentPairingHandshake;
   const connectionState = store.account.isConnected
     ? 'connected'
     : isHandshakeInProgress
@@ -651,7 +650,6 @@ function createSessionRuntime(ownerId: string, id: string, dataDir: string): Ses
     currentPairingCode: null,
     pendingDisplayName: null,
     isSocketStarting: false,
-    socketStartedAt: 0,
     nextSocketAttemptAt: 0,
     qrSubscribers: new Set(),
     reconnectTimer: null,
@@ -1421,7 +1419,6 @@ function upsertConversationFromChat(ch: any): any | null {
 async function startWhatsAppSocket(forceFreshAuth = false) {
   if (runtime.isSocketStarting) return;
   runtime.isSocketStarting = true;
-  runtime.socketStartedAt = Date.now();
   runtime.nextSocketAttemptAt = 0;
   runtime.isSocketReadyForPairing = false;
   if (!store.account.isConnected) {
@@ -1479,9 +1476,6 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
     runtime.waSocket = sock;
 
     sock.ev.on('creds.update', () => {
-      if (state.creds.me) {
-        runtime.lastPairingActivityAt = Date.now();
-      }
       saveCreds();
       hydrateLidMappingsFromAuthDir();
     });
@@ -2359,7 +2353,6 @@ app.get(['/api/avatar/:jid', '/api/v1/avatar/:jid'], requireApiToken, async (req
 // 3. Get Live WhatsApp Web QR Code
 app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) => {
   const forceRefresh = req.query.refresh === 'true';
-  const isHandshakeInProgress = getQRConnectionStatus().connectionState === 'reconnecting';
   const hasRecentPairingHandshake =
     runtime.lastPairingActivityAt > 0 && Date.now() - runtime.lastPairingActivityAt < 45000;
   const isStaleReconnectState =
@@ -2367,19 +2360,8 @@ app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) =
     store.account.connectionState === 'reconnecting' &&
     runtime.reconnectTimer === null &&
     !hasRecentPairingHandshake;
-  const isSocketWaitingForQR = Boolean(runtime.waSocket) && !runtime.currentQRDataUrl;
-  const canRestartSocketWaitingForQR =
-    isSocketWaitingForQR &&
-    !runtime.isSocketStarting &&
-    runtime.reconnectTimer === null &&
-    Date.now() - runtime.socketStartedAt >= 30000;
 
-  if (
-    forceRefresh &&
-    !store.account.isConnected &&
-    !isHandshakeInProgress &&
-    (!isSocketWaitingForQR || canRestartSocketWaitingForQR)
-  ) {
+  if (forceRefresh && !store.account.isConnected && !runtime.isSocketStarting) {
     runtime.lastPairingActivityAt = 0;
     await startWhatsAppSocket(true);
   } else if (
@@ -2392,6 +2374,7 @@ app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) =
     startWhatsAppSocket(false);
   }
 
+  const isHandshakeInProgress = getQRConnectionStatus().connectionState === 'reconnecting';
   if (
     !runtime.currentQRDataUrl &&
     !store.account.isConnected &&
