@@ -218,16 +218,21 @@ function validateNewTenantCredentials(
   if (apiTokens.some((record) => record.ownerId === tenantId)) {
     return { status: 409, error: 'This tenant ID is already registered. Use its existing API token.' };
   }
+  const isUuidV4Token =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(token);
   const isLegacyRandomToken = /^wsh_[0-9a-f]{64}$/i.test(token);
+  const isLongHighEntropyToken =
+    token.length >= 64 &&
+    token.length <= 256 &&
+    /^[A-Za-z0-9_-]+$/.test(token) &&
+    new Set(token).size >= 20;
   if (
-    token.length < 64 ||
-    token.length > 256 ||
-    !/^[A-Za-z0-9_-]+$/.test(token) ||
-    (!isLegacyRandomToken && new Set(token).size < 20)
+    token.toLowerCase() === tenantId.toLowerCase() ||
+    (!isUuidV4Token && !isLegacyRandomToken && !isLongHighEntropyToken)
   ) {
     return {
       status: 400,
-      error: 'API token must be 64-256 URL-safe characters with at least 20 distinct characters, or use the existing wsh_ plus 64-hex token format.',
+      error: 'API token must be a UUIDv4, an existing wsh_ plus 64-hex token, or 64-256 URL-safe characters with at least 20 distinct characters. It must differ from the tenant ID.',
     };
   }
 
