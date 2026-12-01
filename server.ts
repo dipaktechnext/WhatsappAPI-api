@@ -171,6 +171,7 @@ interface ApiTokenRecord {
   ownerId: string;
   createdAt: number;
   lastUsedAt: number | null;
+  connectionEstablished?: boolean;
 }
 
 function loadApiTokens(): ApiTokenRecord[] {
@@ -203,6 +204,23 @@ const apiTokens = loadApiTokens();
 
 function saveApiTokens() {
   fs.writeFileSync(API_TOKENS_FILE, JSON.stringify(apiTokens, null, 2), 'utf-8');
+}
+
+function markTenantConnectionEstablished(ownerId: string) {
+  let changed = false;
+  for (const record of apiTokens) {
+    if (record.ownerId === ownerId && record.connectionEstablished !== true) {
+      record.connectionEstablished = true;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+
+  try {
+    saveApiTokens();
+  } catch (error) {
+    console.error('Could not persist tenant connection state:', error);
+  }
 }
 
 function validateNewTenantCredentials(
@@ -1650,6 +1668,7 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
         store.account.phoneNumber = formattedPhone;
         store.account.displayName = name;
         store.account.deviceInfo = formattedPhone ? `WhatsApp Linked · ${formattedPhone}` : 'WhatsApp Linked';
+        markTenantConnectionEstablished(runtime.ownerId);
         store.account.lastSyncTimestamp = Date.now();
 
         store.syncProgress.progressPercent = 100;
@@ -2340,6 +2359,7 @@ app.post('/api/api-tokens', requireLocalRequest, (req, res) => {
     ownerId: requestedOwnerId,
     createdAt: Date.now(),
     lastUsedAt: null,
+    connectionEstablished: false,
   };
   apiTokens.unshift(record);
 
@@ -2383,6 +2403,7 @@ app.post(['/api/tenant/register', '/api/v1/tenant/register'], (req, res) => {
     ownerId: tenantId,
     createdAt: Date.now(),
     lastUsedAt: null,
+    connectionEstablished: false,
   };
   apiTokens.unshift(record);
 
@@ -2479,6 +2500,117 @@ app.use('/api', (req, res, next) => {
     return next();
   }
   return requireLocalRequest(req, res, next);
+});
+
+app.post('/api/v1/auth/cleanup-pending', requireApiToken, async (_req, res) => {
+  if (runtime.ownerId === 'local') {
+    return res.status(403).json({ error: 'Local sessions cannot be cleared by this endpoint.' });
+  }
+
+  const tenantTokens = apiTokens.filter((record) => record.ownerId === runtime.ownerId);
+  if (tenantTokens.length === 0) {
+    return res.json({ deleted: false });
+  }
+
+  const hasConnectionHistory = () =>
+    Boolean(
+      store.account.isConnected ||
+        store.account.id ||
+        store.account.phoneNumber ||
+        store.account.lastSyncTimestamp ||
+        store.account.totalMessagesCount ||
+        store.syncProgress.lastSuccessTimestamp ||
+        store.conversations.length ||
+        store.contacts.length ||
+        Object.keys(store.messages).length
+    );
+
+  if (hasConnectionHistory()) {
+    markTenantConnectionEstablished(runtime.ownerId);
+    return res.json({ deleted: false });
+  }
+
+  const hasNewPendingRegistration = tenantTokens.some((record) => record.connectionEstablished === false);
+  const hasRecentLegacyPendingRegistration = tenantTokens.some(
+    (record) =>
+      record.connectionEstablished === undefined &&
+      Date.now() - record.createdAt < 24 * 60 * 60 * 1000
+  );
+  if (!hasNewPendingRegistration && !hasRecentLegacyPendingRegistration) {
+    return res.json({ deleted: false });
+  }
+
+  const startDeadline = Date.now() + 15000;
+  while (runtime.isSocketStarting && Date.now() < startDeadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+  }
+  if (runtime.isSocketStarting) {
+    return res.status(409).json({ error: 'The WhatsApp session is still starting. Refresh again shortly.' });
+  }
+  if (hasConnectionHistory()) {
+    markTenantConnectionEstablished(runtime.ownerId);
+    return res.json({ deleted: false });
+  }
+
+  const sessionsRoot = path.resolve(DATA_DIR, 'sessions');
+  const sessionDir = path.resolve(path.dirname(runtime.dataFile));
+  if (path.dirname(sessionDir) !== sessionsRoot) {
+    console.error('Refusing to remove a tenant session outside the sessions directory:', sessionDir);
+    return res.status(500).json({ error: 'Could not safely remove the pending session.' });
+  }
+
+  if (runtime.reconnectTimer) clearTimeout(runtime.reconnectTimer);
+  if (runtime.pairingHandshakeTimer) clearTimeout(runtime.pairingHandshakeTimer);
+  if (runtime.saveDebounceTimer) clearTimeout(runtime.saveDebounceTimer);
+  runtime.reconnectTimer = null;
+  runtime.pairingHandshakeTimer = null;
+  runtime.saveDebounceTimer = null;
+  runtime.lastPairingActivityAt = 0;
+  runtime.currentRawQR = null;
+  runtime.currentQRDataUrl = null;
+  runtime.currentPairingCode = null;
+  runtime.pendingDisplayName = null;
+  runtime.isSocketReadyForPairing = false;
+  store.account.isConnected = false;
+  store.account.connectionState = 'disconnected';
+  store.syncProgress.error = null;
+
+  const socket = runtime.waSocket;
+  runtime.waSocket = null;
+  if (socket) {
+    try {
+      socket.ev?.removeAllListeners?.();
+      socket.end(new Error('Pending tenant session was cleared after page reload.'));
+    } catch (error) {
+      console.error('Could not cleanly stop the pending WhatsApp socket:', error);
+    }
+  }
+
+  try {
+    fs.rmSync(sessionDir, { recursive: true, force: true });
+  } catch (error) {
+    console.error('Could not remove pending tenant session files:', error);
+    return res.status(500).json({ error: 'Could not remove the pending WhatsApp session.' });
+  }
+
+  const originalTokens = apiTokens.slice();
+  for (let index = apiTokens.length - 1; index >= 0; index -= 1) {
+    if (apiTokens[index].ownerId === runtime.ownerId) {
+      apiTokens.splice(index, 1);
+    }
+  }
+  try {
+    saveApiTokens();
+  } catch (error) {
+    apiTokens.splice(0, apiTokens.length, ...originalTokens);
+    console.error('Could not remove pending tenant credentials:', error);
+    return res.status(500).json({ error: 'Could not remove the pending tenant credentials.' });
+  }
+
+  notifyQRSubscribers();
+  runtime.qrSubscribers.clear();
+  sessionRuntimes.delete(runtime.ownerId);
+  res.json({ deleted: true });
 });
 
 // 1. System Status
