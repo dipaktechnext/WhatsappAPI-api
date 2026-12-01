@@ -1486,12 +1486,25 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
     hydrateLidMappingsFromAuthDir();
 
     let version: [number, number, number] = [2, 3000, 1020608496];
+    let versionFetchTimeout: ReturnType<typeof setTimeout> | null = null;
     try {
-      const latest = await fetchLatestBaileysVersion();
+      const latest = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise<never>((_resolve, reject) => {
+          versionFetchTimeout = setTimeout(
+            () => reject(new Error('Timed out fetching the latest WhatsApp Web version.')),
+            10000
+          );
+        }),
+      ]);
       if (latest?.version) {
         version = latest.version;
       }
-    } catch {}
+    } catch (error) {
+      console.error('Could not fetch the latest WhatsApp Web version; using the configured fallback:', error);
+    } finally {
+      if (versionFetchTimeout) clearTimeout(versionFetchTimeout);
+    }
 
     const sock = makeWASocket({
       version,
