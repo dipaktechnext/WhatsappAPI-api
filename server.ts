@@ -120,6 +120,7 @@ interface SessionRuntime {
   currentPairingCode: string | null;
   pendingDisplayName: string | null;
   isSocketStarting: boolean;
+  nextSocketAttemptAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   isSocketReadyForPairing: boolean;
   socketReadyWaiters: Array<() => void>;
@@ -599,6 +600,7 @@ function createSessionRuntime(ownerId: string, id: string, dataDir: string): Ses
     currentPairingCode: null,
     pendingDisplayName: null,
     isSocketStarting: false,
+    nextSocketAttemptAt: 0,
     reconnectTimer: null,
     isSocketReadyForPairing: false,
     socketReadyWaiters: [],
@@ -1366,7 +1368,13 @@ function upsertConversationFromChat(ch: any): any | null {
 async function startWhatsAppSocket(forceFreshAuth = false) {
   if (runtime.isSocketStarting) return;
   runtime.isSocketStarting = true;
+  runtime.nextSocketAttemptAt = 0;
   runtime.isSocketReadyForPairing = false;
+  if (!store.account.isConnected) {
+    store.account.connectionState = 'connecting';
+    store.syncProgress.error = null;
+    saveStore(store);
+  }
 
   if (runtime.reconnectTimer) {
     clearTimeout(runtime.reconnectTimer);
@@ -1919,6 +1927,9 @@ async function startWhatsAppSocket(forceFreshAuth = false) {
   } catch (err) {
     console.error('Failed to initialize Baileys socket:', err);
     store.account.connectionState = 'disconnected';
+    store.syncProgress.error = err instanceof Error ? err.message : String(err);
+    runtime.lastPairingActivityAt = 0;
+    runtime.nextSocketAttemptAt = Date.now() + 10000;
     saveStore(store);
   } finally {
     runtime.isSocketStarting = false;
@@ -2291,31 +2302,61 @@ app.get(['/api/avatar/:jid', '/api/v1/avatar/:jid'], requireApiToken, async (req
 // 3. Get Live WhatsApp Web QR Code
 app.get(['/api/auth/qr', '/api/v1/auth/qr'], requireApiToken, async (req, res) => {
   const forceRefresh = req.query.refresh === 'true';
+  const hasRecentPairingHandshake =
+    runtime.lastPairingActivityAt > 0 && Date.now() - runtime.lastPairingActivityAt < 45000;
   const isHandshakeInProgress =
     !store.account.isConnected &&
-    (store.account.connectionState === 'reconnecting' ||
-      runtime.reconnectTimer !== null ||
-      (Boolean(runtime.waSocket?.authState?.creds?.me) && Date.now() - runtime.lastPairingActivityAt < 45000));
+    !runtime.currentQRDataUrl &&
+    (runtime.reconnectTimer !== null || hasRecentPairingHandshake);
+  const isStaleReconnectState =
+    !store.account.isConnected &&
+    store.account.connectionState === 'reconnecting' &&
+    runtime.reconnectTimer === null &&
+    !hasRecentPairingHandshake;
 
   if (forceRefresh && !store.account.isConnected && !isHandshakeInProgress) {
     runtime.lastPairingActivityAt = 0;
     await startWhatsAppSocket(true);
-  } else if (!runtime.waSocket && !store.account.isConnected && !runtime.isSocketStarting && runtime.reconnectTimer === null) {
+  } else if (
+    (!runtime.waSocket || isStaleReconnectState) &&
+    !store.account.isConnected &&
+    !runtime.isSocketStarting &&
+    runtime.reconnectTimer === null &&
+    Date.now() >= runtime.nextSocketAttemptAt
+  ) {
     startWhatsAppSocket(false);
   }
 
-  if (!runtime.currentQRDataUrl && !store.account.isConnected && !isHandshakeInProgress) {
+  if (
+    !runtime.currentQRDataUrl &&
+    !store.account.isConnected &&
+    !isHandshakeInProgress &&
+    (runtime.isSocketStarting || runtime.waSocket)
+  ) {
     try {
       await waitForSocketReady(2500);
     } catch {}
   }
 
+  const connectionState = store.account.isConnected
+    ? 'connected'
+    : isHandshakeInProgress
+      ? 'reconnecting'
+      : runtime.currentQRDataUrl
+        ? 'connecting'
+        : store.account.connectionState === 'reconnecting'
+          ? 'connecting'
+          : store.account.connectionState;
   res.json({
     isConnected: store.account.isConnected,
-    connectionState: isHandshakeInProgress ? 'reconnecting' : store.account.connectionState,
-    qrDataUrl: isHandshakeInProgress ? null : runtime.currentQRDataUrl,
-    pairingCode: isHandshakeInProgress ? null : runtime.currentPairingCode,
+    connectionState,
+    qrDataUrl: runtime.currentQRDataUrl,
+    pairingCode: runtime.currentPairingCode,
     expiresInSeconds: 60,
+    retryAfterSeconds: connectionState === 'reconnecting'
+      ? 10
+      : Math.max(3, Math.ceil((runtime.nextSocketAttemptAt - Date.now()) / 1000)),
+    error: store.syncProgress.error,
   });
 });
 
